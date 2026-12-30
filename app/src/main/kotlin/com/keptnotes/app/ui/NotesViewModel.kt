@@ -317,7 +317,8 @@ class NotesViewModel(
         viewModelScope.launch {
             if (syncStatus.value.isSyncing) return@launch
             syncStatus.value = syncStatus.value.copy(isSyncing = true)
-            val outcome = repository.syncWithNas()
+            val outcome = runCatching { repository.syncWithNas() }
+                .getOrElse { ex -> SyncOutcome.Offline(ex.message ?: "Sync failed") }
             val banner = when (outcome) {
                 is SyncOutcome.Success -> if (silent) null else "Synced ${outcome.syncedCount} notes via ${outcome.routeLabel}"
                 is SyncOutcome.Offline -> if (silent) null else "Offline: ${outcome.reason}"

@@ -24,7 +24,7 @@ class KeptSyncWorker(
         if (!prefs.isSignedIn || !prefs.autoSync) {
             return Result.success()
         }
-        app.notesRepository.syncWithNas()
+        runCatching { app.notesRepository.syncWithNas() }
         return Result.success()
     }
 

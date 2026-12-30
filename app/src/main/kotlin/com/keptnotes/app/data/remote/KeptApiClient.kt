@@ -6,9 +6,18 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.zip.GZIPInputStream
 
 @Serializable
 data class KeptLoginRequest(
@@ -33,7 +42,13 @@ data class KeptLoginResponse(
 )
 
 @Serializable
-data class KeptNoteDto(
+data class KeptLabelWriteDto(
+    val name: String,
+    val added: Boolean = true,
+)
+
+@Serializable
+data class KeptNoteWriteDto(
     val id: Long? = null,
     val syncId: String = "",
     val noteTitle: String = "",
@@ -41,7 +56,7 @@ data class KeptNoteDto(
     val bgColor: String = "",
     val checkBoxes: List<ChecklistItem> = emptyList(),
     val isCbox: Boolean = false,
-    val labels: List<String> = emptyList(),
+    val labels: List<KeptLabelWriteDto> = emptyList(),
     val binder: String = "",
     val pinned: Boolean = false,
     val archived: Boolean = false,
@@ -53,8 +68,56 @@ data class KeptNoteDto(
 )
 
 @Serializable
+data class KeptNoteReadDto(
+    val id: Long? = null,
+    val syncId: String = "",
+    val noteTitle: String = "",
+    val noteBody: String = "",
+    val bgColor: String = "",
+    val checkBoxes: List<JsonElement> = emptyList(),
+    val isCbox: Boolean = false,
+    val labels: List<JsonElement> = emptyList(),
+    val binder: String = "",
+    val pinned: Boolean = false,
+    val archived: Boolean = false,
+    val trashed: Boolean = false,
+    val locked: Boolean = false,
+    val sortOrder: Double = 0.0,
+    val createdAt: String = "",
+    val updatedAt: String = "",
+) {
+    fun parsedLabels(): List<String> = labels.mapNotNull { elem ->
+        when (elem) {
+            is JsonPrimitive -> elem.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            is JsonObject -> {
+                val added = elem["added"]?.jsonPrimitive?.booleanOrNull
+                if (added == false) null
+                else elem["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            }
+            else -> null
+        }
+    }.distinct()
+
+    fun parsedCheckboxes(): List<ChecklistItem> = checkBoxes.mapIndexedNotNull { idx, elem ->
+        val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
+        val idVal = obj["id"]?.jsonPrimitive?.longOrNull
+            ?: obj["id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+            ?: (idx + 1L)
+        val dataVal = obj["data"]?.jsonPrimitive?.contentOrNull ?: ""
+        val doneVal = obj["done"]?.jsonPrimitive?.booleanOrNull ?: false
+        val indentVal = obj["indentLevel"]?.jsonPrimitive?.intOrNull ?: 0
+        ChecklistItem(
+            id = idVal,
+            data = dataVal,
+            done = doneVal,
+            indentLevel = indentVal.coerceIn(0, 3),
+        )
+    }
+}
+
+@Serializable
 data class KeptBootstrapResponse(
-    val notes: List<KeptNoteDto> = emptyList(),
+    val notes: List<KeptNoteReadDto> = emptyList(),
     val cursor: Long = 0L,
     val serverTime: Long = 0L,
 )
@@ -78,6 +141,8 @@ class KeptApiClient {
         ignoreUnknownKeys = true
         encodeDefaults = true
         explicitNulls = false
+        coerceInputValues = true
+        isLenient = true
     }
 
     fun normalizeUrl(raw: String): String {
@@ -168,7 +233,7 @@ class KeptApiClient {
                 403 -> Result.failure(KeptAuthException(parsed?.error ?: "Account disabled or pending approval"))
                 else -> Result.failure(IOException(parsed?.error ?: "Login failed (HTTP $code)"))
             }
-        } catch (e: IOException) {
+        } catch (e: Exception) {
             Result.failure(KeptOfflineException("Could not reach Kept server: ${e.message}", e))
         }
     }
@@ -185,27 +250,27 @@ class KeptApiClient {
                     401 -> Result.failure(KeptAuthException("Session expired. Please sign in again."))
                     else -> Result.failure(IOException(parseError(body) ?: "Sync pull failed (HTTP $code)"))
                 }
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 Result.failure(KeptOfflineException("Sync pull failed: ${e.message}", e))
             }
         }
 
-    suspend fun createNote(endpoint: ResolvedEndpoint, token: String, note: KeptNoteDto): Result<KeptNoteDto> =
+    suspend fun createNote(endpoint: ResolvedEndpoint, token: String, note: KeptNoteWriteDto): Result<KeptNoteReadDto> =
         withContext(Dispatchers.IO) {
             try {
                 val payload = json.encodeToString(note)
                 val (code, body) = request("POST", "${endpoint.baseUrl}/api/notes", payload, token)
                 when (code) {
-                    in 200..299 -> Result.success(json.decodeFromString<KeptNoteDto>(body))
+                    in 200..299 -> Result.success(json.decodeFromString<KeptNoteReadDto>(body))
                     401 -> Result.failure(KeptAuthException("Session expired. Please sign in again."))
                     else -> Result.failure(IOException(parseError(body) ?: "Create note failed (HTTP $code)"))
                 }
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 Result.failure(KeptOfflineException("Create note failed: ${e.message}", e))
             }
         }
 
-    suspend fun updateNote(endpoint: ResolvedEndpoint, token: String, remoteId: Long, note: KeptNoteDto): Result<Unit> =
+    suspend fun updateNote(endpoint: ResolvedEndpoint, token: String, remoteId: Long, note: KeptNoteWriteDto): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
                 val payload = json.encodeToString(note)
@@ -216,7 +281,7 @@ class KeptApiClient {
                     404 -> Result.failure(IOException("Note not found on server (404)"))
                     else -> Result.failure(IOException(parseError(body) ?: "Update note failed (HTTP $code)"))
                 }
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 Result.failure(KeptOfflineException("Update note failed: ${e.message}", e))
             }
         }
@@ -230,7 +295,7 @@ class KeptApiClient {
                     401 -> Result.failure(KeptAuthException("Session expired. Please sign in again."))
                     else -> Result.failure(IOException(parseError(body) ?: "Delete note failed (HTTP $code)"))
                 }
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 Result.failure(KeptOfflineException("Delete note failed: ${e.message}", e))
             }
         }
@@ -251,6 +316,7 @@ class KeptApiClient {
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
             setRequestProperty("Accept", "application/json")
+            setRequestProperty("Accept-Encoding", "gzip")
             if (bearerToken != null) {
                 setRequestProperty("Authorization", "Bearer $bearerToken")
             }
@@ -266,8 +332,14 @@ class KeptApiClient {
                 }
             }
             val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            val rawStream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val responseText = if (rawStream != null) {
+                val isGzip = conn.contentEncoding.equals("gzip", ignoreCase = true)
+                val decodedStream = if (isGzip) GZIPInputStream(rawStream) else rawStream
+                decodedStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } else {
+                ""
+            }
             code to responseText
         } finally {
             conn.disconnect()

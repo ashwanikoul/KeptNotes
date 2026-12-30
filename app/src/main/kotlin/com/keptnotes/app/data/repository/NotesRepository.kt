@@ -6,7 +6,8 @@ import com.keptnotes.app.data.local.NoteEntity
 import com.keptnotes.app.data.local.PreferencesRepository
 import com.keptnotes.app.data.remote.KeptApiClient
 import com.keptnotes.app.data.remote.KeptAuthException
-import com.keptnotes.app.data.remote.KeptNoteDto
+import com.keptnotes.app.data.remote.KeptLabelWriteDto
+import com.keptnotes.app.data.remote.KeptNoteWriteDto
 import com.keptnotes.app.data.sync.KeptSyncWorker
 import com.keptnotes.app.domain.model.ChecklistItem
 import com.keptnotes.app.domain.model.KeptNote
@@ -228,7 +229,7 @@ class NotesRepository(
                         entity.copy(
                             remoteId = created.id,
                             syncId = created.syncId.ifBlank { entity.syncId },
-                            sortOrder = if (created.sortOrder > 0L) created.sortOrder else entity.sortOrder,
+                            sortOrder = if (created.sortOrder > 0.0) created.sortOrder.toLong() else entity.sortOrder,
                             createdAt = created.createdAt.ifBlank { entity.createdAt },
                             updatedAt = created.updatedAt.ifBlank { entity.updatedAt },
                             dirty = false,
@@ -283,14 +284,14 @@ class NotesRepository(
                     bodyHtml = remote.noteBody,
                     bgColor = remote.bgColor,
                     isChecklist = remote.isCbox,
-                    checkBoxesJson = json.encodeToString(remote.checkBoxes),
-                    labelsJson = json.encodeToString(remote.labels),
+                    checkBoxesJson = json.encodeToString(remote.parsedCheckboxes()),
+                    labelsJson = json.encodeToString(remote.parsedLabels()),
                     binder = remote.binder,
                     pinned = remote.pinned,
                     archived = remote.archived,
                     trashed = remote.trashed,
                     locked = remote.locked,
-                    sortOrder = remote.sortOrder,
+                    sortOrder = remote.sortOrder.toLong(),
                     createdAt = remote.createdAt,
                     updatedAt = remote.updatedAt,
                     dirty = false,
@@ -350,7 +351,7 @@ class NotesRepository(
         pendingDelete = pendingDelete,
     )
 
-    private fun NoteEntity.toRemoteDto(): KeptNoteDto = KeptNoteDto(
+    private fun NoteEntity.toRemoteDto(): KeptNoteWriteDto = KeptNoteWriteDto(
         id = remoteId,
         syncId = syncId,
         noteTitle = title,
@@ -358,7 +359,7 @@ class NotesRepository(
         bgColor = bgColor,
         checkBoxes = decodeCheckboxes(checkBoxesJson),
         isCbox = isChecklist,
-        labels = decodeLabels(labelsJson),
+        labels = decodeLabels(labelsJson).map { KeptLabelWriteDto(name = it, added = true) },
         binder = binder,
         pinned = pinned,
         archived = archived,

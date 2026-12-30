@@ -54,7 +54,11 @@ class KeptNotesUnitTest {
                     {"id": 1, "data": "Coffee", "done": false, "indentLevel": 0},
                     {"id": 2, "data": "Oat milk", "done": true, "indentLevel": 1}
                   ],
-                  "labels": ["Home", "Shopping"],
+                  "labels": [
+                    {"id": 1, "name": "Home", "added": true},
+                    {"id": 2, "name": "Shopping", "added": true},
+                    {"id": 3, "name": "Removed", "added": false}
+                  ],
                   "pinned": true,
                   "archived": false,
                   "trashed": false,
@@ -72,10 +76,11 @@ class KeptNotesUnitTest {
         assertEquals(42L, note.id)
         assertEquals("Groceries", note.noteTitle)
         assertTrue(note.isCbox)
-        assertEquals(2, note.checkBoxes.size)
-        assertEquals("Oat milk", note.checkBoxes[1].data)
-        assertTrue(note.checkBoxes[1].done)
-        assertEquals(1, note.checkBoxes[1].indentLevel)
-        assertEquals(listOf("Home", "Shopping"), note.labels)
+        val boxes = note.parsedCheckboxes()
+        assertEquals(2, boxes.size)
+        assertEquals("Oat milk", boxes[1].data)
+        assertTrue(boxes[1].done)
+        assertEquals(1, boxes[1].indentLevel)
+        assertEquals(listOf("Home", "Shopping"), note.parsedLabels())
     }
 }

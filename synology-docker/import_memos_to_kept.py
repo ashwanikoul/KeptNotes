@@ -220,12 +220,13 @@ def convert_memo_to_kept_note(memo: Dict[str, Any]) -> Dict[str, Any]:
                 "done": done,
                 "indentLevel": indent,
             })
+        kept_labels = [{"name": tag, "added": True} for tag in found_tags]
         return {
             "noteTitle": title,
             "noteBody": "",
             "isCbox": True,
             "checkBoxes": check_boxes,
-            "labels": found_tags,
+            "labels": kept_labels,
             "pinned": bool(memo.get("pinned", False)),
             "archived": bool(memo.get("archived", False)),
             "trashed": False,
@@ -244,7 +245,7 @@ def convert_memo_to_kept_note(memo: Dict[str, Any]) -> Dict[str, Any]:
         "noteBody": "".join(html_parts),
         "isCbox": False,
         "checkBoxes": [],
-        "labels": found_tags,
+        "labels": [{"name": tag, "added": True} for tag in found_tags],
         "pinned": bool(memo.get("pinned", False)),
         "archived": bool(memo.get("archived", False)),
         "trashed": False,

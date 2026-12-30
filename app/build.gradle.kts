@@ -13,8 +13,12 @@ android {
     applicationId = "com.keptnotes.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0.0"
+    versionCode = 2
+    versionName = "1.0.1"
+  }
+
+  base {
+    archivesName.set("kept-notes")
   }
 
   buildTypes {
@@ -72,4 +76,11 @@ dependencies {
 
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
+}
+
+tasks.register<Copy>("packageKeptNotesApk") {
+  dependsOn("assembleDebug")
+  from(layout.buildDirectory.file("outputs/apk/debug/kept-notes-debug.apk"))
+  into(layout.buildDirectory.dir("outputs/release-apk"))
+  rename { "kept-notes.apk" }
 }
