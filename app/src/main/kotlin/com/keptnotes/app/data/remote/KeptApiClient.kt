@@ -1,0 +1,276 @@
+package com.keptnotes.app.data.remote
+
+import com.keptnotes.app.domain.model.ChecklistItem
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+
+@Serializable
+data class KeptLoginRequest(
+    val username: String,
+    val password: String,
+    val totpToken: String? = null,
+)
+
+@Serializable
+data class KeptUserDto(
+    val id: Long = 0L,
+    val username: String = "",
+    val displayName: String = "",
+)
+
+@Serializable
+data class KeptLoginResponse(
+    val token: String = "",
+    val user: KeptUserDto? = null,
+    val error: String? = null,
+    val requires2FA: Boolean = false,
+)
+
+@Serializable
+data class KeptNoteDto(
+    val id: Long? = null,
+    val syncId: String = "",
+    val noteTitle: String = "",
+    val noteBody: String = "",
+    val bgColor: String = "",
+    val checkBoxes: List<ChecklistItem> = emptyList(),
+    val isCbox: Boolean = false,
+    val labels: List<String> = emptyList(),
+    val binder: String = "",
+    val pinned: Boolean = false,
+    val archived: Boolean = false,
+    val trashed: Boolean = false,
+    val locked: Boolean = false,
+    val sortOrder: Long = 0L,
+    val createdAt: String = "",
+    val updatedAt: String = "",
+)
+
+@Serializable
+data class KeptBootstrapResponse(
+    val notes: List<KeptNoteDto> = emptyList(),
+    val cursor: Long = 0L,
+    val serverTime: Long = 0L,
+)
+
+@Serializable
+data class KeptErrorResponse(
+    val error: String? = null,
+    val requires2FA: Boolean = false,
+)
+
+data class ResolvedEndpoint(
+    val routeLabel: String, // "LAN" or "Tailscale"
+    val baseUrl: String,
+)
+
+class KeptAuthException(message: String, val requires2FA: Boolean = false) : Exception(message)
+class KeptOfflineException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+class KeptApiClient {
+    val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+    }
+
+    fun normalizeUrl(raw: String): String {
+        val trimmed = raw.trim().trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        return if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            trimmed
+        } else {
+            "http://$trimmed"
+        }
+    }
+
+    /**
+     * Resolves the first reachable Kept NAS endpoint (trying the last working route first,
+     * then failing over between LAN and Tailscale).
+     */
+    suspend fun resolveReachableEndpoint(
+        lanUrl: String,
+        tailscaleUrl: String,
+        preferredRoute: String = "",
+    ): Result<ResolvedEndpoint> = withContext(Dispatchers.IO) {
+        val candidates = buildList {
+            val lan = normalizeUrl(lanUrl)
+            val ts = normalizeUrl(tailscaleUrl)
+            if (preferredRoute.equals("Tailscale", ignoreCase = true)) {
+                if (ts.isNotEmpty()) add(ResolvedEndpoint("Tailscale", ts))
+                if (lan.isNotEmpty() && lan != ts) add(ResolvedEndpoint("LAN", lan))
+            } else {
+                if (lan.isNotEmpty()) add(ResolvedEndpoint("LAN", lan))
+                if (ts.isNotEmpty() && ts != lan) add(ResolvedEndpoint("Tailscale", ts))
+            }
+        }
+        if (candidates.isEmpty()) {
+            return@withContext Result.failure(KeptOfflineException("No NAS server URL configured"))
+        }
+
+        var lastError: Throwable? = null
+        for (candidate in candidates) {
+            try {
+                val (code, _) = request("GET", "${candidate.baseUrl}/api/health", null, null, connectTimeoutMs = 3500, readTimeoutMs = 4500)
+                if (code in 200..299) {
+                    return@withContext Result.success(candidate)
+                }
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        Result.failure(KeptOfflineException("NAS unreachable on LAN and Tailscale", lastError))
+    }
+
+    suspend fun login(
+        lanUrl: String,
+        tailscaleUrl: String,
+        username: String,
+        password: String,
+        totpToken: String? = null,
+        preferredRoute: String = "",
+    ): Result<Pair<ResolvedEndpoint, KeptLoginResponse>> = withContext(Dispatchers.IO) {
+        val endpoint = resolveReachableEndpoint(lanUrl, tailscaleUrl, preferredRoute)
+            .getOrElse { return@withContext Result.failure(it) }
+
+        val payload = json.encodeToString(
+            KeptLoginRequest(
+                username = username.trim(),
+                password = password,
+                totpToken = totpToken?.trim()?.ifEmpty { null },
+            ),
+        )
+        try {
+            val (code, body) = request("POST", "${endpoint.baseUrl}/api/auth/login", payload, null)
+            val parsed = runCatching { json.decodeFromString<KeptLoginResponse>(body) }.getOrNull()
+            when (code) {
+                in 200..299 -> {
+                    if (parsed != null && parsed.token.isNotBlank()) {
+                        Result.success(endpoint to parsed)
+                    } else {
+                        Result.failure(IOException(parsed?.error ?: "Unexpected login response"))
+                    }
+                }
+                401 -> Result.failure(
+                    KeptAuthException(
+                        message = parsed?.error ?: "Invalid username or password",
+                        requires2FA = parsed?.requires2FA == true,
+                    ),
+                )
+                403 -> Result.failure(KeptAuthException(parsed?.error ?: "Account disabled or pending approval"))
+                else -> Result.failure(IOException(parsed?.error ?: "Login failed (HTTP $code)"))
+            }
+        } catch (e: IOException) {
+            Result.failure(KeptOfflineException("Could not reach Kept server: ${e.message}", e))
+        }
+    }
+
+    suspend fun fetchBootstrap(endpoint: ResolvedEndpoint, token: String): Result<KeptBootstrapResponse> =
+        withContext(Dispatchers.IO) {
+            try {
+                val (code, body) = request("GET", "${endpoint.baseUrl}/api/sync/bootstrap", null, token)
+                when (code) {
+                    in 200..299 -> {
+                        val parsed = json.decodeFromString<KeptBootstrapResponse>(body)
+                        Result.success(parsed)
+                    }
+                    401 -> Result.failure(KeptAuthException("Session expired. Please sign in again."))
+                    else -> Result.failure(IOException(parseError(body) ?: "Sync pull failed (HTTP $code)"))
+                }
+            } catch (e: IOException) {
+                Result.failure(KeptOfflineException("Sync pull failed: ${e.message}", e))
+            }
+        }
+
+    suspend fun createNote(endpoint: ResolvedEndpoint, token: String, note: KeptNoteDto): Result<KeptNoteDto> =
+        withContext(Dispatchers.IO) {
+            try {
+                val payload = json.encodeToString(note)
+                val (code, body) = request("POST", "${endpoint.baseUrl}/api/notes", payload, token)
+                when (code) {
+                    in 200..299 -> Result.success(json.decodeFromString<KeptNoteDto>(body))
+                    401 -> Result.failure(KeptAuthException("Session expired. Please sign in again."))
+                    else -> Result.failure(IOException(parseError(body) ?: "Create note failed (HTTP $code)"))
+                }
+            } catch (e: IOException) {
+                Result.failure(KeptOfflineException("Create note failed: ${e.message}", e))
+            }
+        }
+
+    suspend fun updateNote(endpoint: ResolvedEndpoint, token: String, remoteId: Long, note: KeptNoteDto): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                val payload = json.encodeToString(note)
+                val (code, body) = request("PUT", "${endpoint.baseUrl}/api/notes/$remoteId", payload, token)
+                when (code) {
+                    in 200..299 -> Result.success(Unit)
+                    401 -> Result.failure(KeptAuthException("Session expired. Please sign in again."))
+                    404 -> Result.failure(IOException("Note not found on server (404)"))
+                    else -> Result.failure(IOException(parseError(body) ?: "Update note failed (HTTP $code)"))
+                }
+            } catch (e: IOException) {
+                Result.failure(KeptOfflineException("Update note failed: ${e.message}", e))
+            }
+        }
+
+    suspend fun deleteNote(endpoint: ResolvedEndpoint, token: String, remoteId: Long): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                val (code, body) = request("DELETE", "${endpoint.baseUrl}/api/notes/$remoteId", null, token)
+                when (code) {
+                    in 200..299, 404 -> Result.success(Unit)
+                    401 -> Result.failure(KeptAuthException("Session expired. Please sign in again."))
+                    else -> Result.failure(IOException(parseError(body) ?: "Delete note failed (HTTP $code)"))
+                }
+            } catch (e: IOException) {
+                Result.failure(KeptOfflineException("Delete note failed: ${e.message}", e))
+            }
+        }
+
+    private fun parseError(body: String): String? =
+        runCatching { json.decodeFromString<KeptErrorResponse>(body).error }.getOrNull()
+
+    private fun request(
+        method: String,
+        urlString: String,
+        body: String?,
+        bearerToken: String?,
+        connectTimeoutMs: Int = 6000,
+        readTimeoutMs: Int = 15000,
+    ): Pair<Int, String> {
+        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            setRequestProperty("Accept", "application/json")
+            if (bearerToken != null) {
+                setRequestProperty("Authorization", "Bearer $bearerToken")
+            }
+            if (body != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+        }
+        return try {
+            if (body != null) {
+                conn.outputStream.use { out ->
+                    out.write(body.toByteArray(Charsets.UTF_8))
+                }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            code to responseText
+        } finally {
+            conn.disconnect()
+        }
+    }
+}

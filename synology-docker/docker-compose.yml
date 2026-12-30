@@ -1,0 +1,14 @@
+services:
+  kept:
+    image: ghcr.io/ericerkz/kept:latest
+    container_name: kept-notes
+    restart: unless-stopped
+    user: "0:0"
+    entrypoint: ["node", "server/server.js"]
+    ports:
+      - "6767:6767"
+    environment:
+      - KEPT_CORS_ALLOW_ALL=1
+      - TZ=Europe/London
+    volumes:
+      - ./data:/app/data
