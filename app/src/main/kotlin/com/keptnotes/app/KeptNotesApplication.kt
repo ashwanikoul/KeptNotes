@@ -6,6 +6,7 @@ import androidx.room.Room
 import com.keptnotes.app.data.local.KeptDatabase
 import com.keptnotes.app.data.local.PreferencesRepository
 import com.keptnotes.app.data.remote.KeptApiClient
+import com.keptnotes.app.data.remote.NoteImageCache
 import com.keptnotes.app.data.repository.NotesRepository
 import com.keptnotes.app.data.sync.KeptSyncWorker
 import com.keptnotes.app.icon.ThemeIconManager
@@ -23,6 +24,8 @@ class KeptNotesApplication : Application() {
         private set
     lateinit var apiClient: KeptApiClient
         private set
+    lateinit var imageCache: NoteImageCache
+        private set
     lateinit var notesRepository: NotesRepository
         private set
 
@@ -32,9 +35,14 @@ class KeptNotesApplication : Application() {
             applicationContext,
             KeptDatabase::class.java,
             "kept_notes.db",
-        ).build()
+        ).addMigrations(KeptDatabase.MIGRATION_1_2).build()
         preferencesRepository = PreferencesRepository(applicationContext)
         apiClient = KeptApiClient()
+        imageCache = NoteImageCache(
+            context = applicationContext,
+            preferences = preferencesRepository,
+            api = apiClient,
+        )
         notesRepository = NotesRepository(
             context = applicationContext,
             noteDao = database.noteDao(),

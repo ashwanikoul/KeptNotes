@@ -1,6 +1,7 @@
 package com.keptnotes.app.ui
 
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -9,10 +10,12 @@ import com.keptnotes.app.data.local.PreferencesRepository
 import com.keptnotes.app.data.local.ThemeMode
 import com.keptnotes.app.data.remote.KeptApiClient
 import com.keptnotes.app.data.remote.KeptAuthException
+import com.keptnotes.app.data.remote.NoteImageCache
 import com.keptnotes.app.data.repository.NotesRepository
 import com.keptnotes.app.data.repository.SyncOutcome
 import com.keptnotes.app.domain.model.ChecklistItem
 import com.keptnotes.app.domain.model.KeptNote
+import com.keptnotes.app.domain.model.NoteImage
 import com.keptnotes.app.icon.ThemeIconManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -71,6 +74,7 @@ class NotesViewModel(
     private val repository: NotesRepository,
     private val preferences: PreferencesRepository,
     private val api: KeptApiClient,
+    val imageCache: NoteImageCache,
 ) : ViewModel() {
 
     private val navFilter = MutableStateFlow(NavFilterState())
@@ -191,6 +195,7 @@ class NotesViewModel(
         bgColor: String,
         isChecklist: Boolean,
         checkBoxes: List<ChecklistItem>,
+        images: List<NoteImage>,
         labels: List<String>,
         binder: String,
         pinned: Boolean,
@@ -199,6 +204,7 @@ class NotesViewModel(
     ) {
         val hasContent = title.isNotBlank() ||
             bodyText.isNotBlank() ||
+            images.isNotEmpty() ||
             checkBoxes.any { it.data.isNotBlank() }
         if (localId == null && !hasContent) return
 
@@ -210,6 +216,7 @@ class NotesViewModel(
                 bgColor = bgColor,
                 isChecklist = isChecklist,
                 checkBoxes = checkBoxes,
+                images = images,
                 labels = labels,
                 binder = binder,
                 pinned = pinned,
@@ -218,6 +225,8 @@ class NotesViewModel(
             )
         }
     }
+
+    suspend fun importPickedPhoto(uri: Uri): NoteImage? = imageCache.copyPickedUriToLocal(uri)
 
     fun toggleChecklistItem(localId: String, itemId: Long) {
         viewModelScope.launch { repository.toggleChecklistItem(localId, itemId) }
@@ -345,10 +354,11 @@ class NotesViewModel(
         private val repository: NotesRepository,
         private val preferences: PreferencesRepository,
         private val api: KeptApiClient,
+        private val imageCache: NoteImageCache,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return NotesViewModel(appContext, repository, preferences, api) as T
+            return NotesViewModel(appContext, repository, preferences, api, imageCache) as T
         }
     }
 }

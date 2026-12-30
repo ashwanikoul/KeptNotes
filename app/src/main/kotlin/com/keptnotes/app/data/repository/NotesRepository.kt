@@ -6,17 +6,21 @@ import com.keptnotes.app.data.local.NoteEntity
 import com.keptnotes.app.data.local.PreferencesRepository
 import com.keptnotes.app.data.remote.KeptApiClient
 import com.keptnotes.app.data.remote.KeptAuthException
+import com.keptnotes.app.data.remote.KeptImageWriteDto
 import com.keptnotes.app.data.remote.KeptLabelWriteDto
 import com.keptnotes.app.data.remote.KeptNoteWriteDto
+import com.keptnotes.app.data.remote.ResolvedEndpoint
 import com.keptnotes.app.data.sync.KeptSyncWorker
 import com.keptnotes.app.domain.model.ChecklistItem
 import com.keptnotes.app.domain.model.KeptNote
 import com.keptnotes.app.domain.model.NoteHtmlConverter
+import com.keptnotes.app.domain.model.NoteImage
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
+import java.io.File
 import java.time.Instant
 import java.util.UUID
 
@@ -50,6 +54,7 @@ class NotesRepository(
         bgColor: String = "",
         isChecklist: Boolean = false,
         checkBoxes: List<ChecklistItem> = emptyList(),
+        images: List<NoteImage> = emptyList(),
         labels: List<String> = emptyList(),
         binder: String = "",
         pinned: Boolean = false,
@@ -61,7 +66,17 @@ class NotesRepository(
         val resolvedLocalId = existing?.localId ?: UUID.randomUUID().toString()
         val resolvedSyncId = existing?.syncId ?: "note-${UUID.randomUUID()}"
         val cleanedCheckboxes = checkBoxes.filter { it.data.isNotBlank() || !isChecklist }
-        val bodyHtml = if (isChecklist) "" else NoteHtmlConverter.plainTextToHtml(bodyText)
+
+        // Preserve existing HTML formatting & inline <img> tags when bodyText hasn't changed,
+        // and preserve inline <img> tags even when bodyText IS edited.
+        val bodyHtml = when {
+            isChecklist -> ""
+            existing != null && existing.bodyText == bodyText && existing.bodyHtml.isNotBlank() -> existing.bodyHtml
+            else -> NoteHtmlConverter.plainTextToHtml(
+                plain = bodyText,
+                preserveInlineImgHtmlFrom = existing?.bodyHtml.orEmpty(),
+            )
+        }
 
         val entity = NoteEntity(
             localId = resolvedLocalId,
@@ -71,8 +86,11 @@ class NotesRepository(
             bodyText = bodyText,
             bodyHtml = bodyHtml,
             bgColor = bgColor,
+            bgImage = existing?.bgImage ?: "",
+            pattern = existing?.pattern ?: "",
             isChecklist = isChecklist,
             checkBoxesJson = json.encodeToString(cleanedCheckboxes),
+            imagesJson = json.encodeToString(images),
             labelsJson = json.encodeToString(labels.map { it.trim() }.filter { it.isNotEmpty() }.distinct()),
             binder = binder.trim(),
             pinned = pinned,
@@ -220,25 +238,36 @@ class NotesRepository(
                 continue
             }
 
-            if (entity.locked) continue // Never overwrite server-encrypted notes from plain editor
+            if (entity.locked) continue
 
-            val dto = entity.toRemoteDto()
-            val pushResult = if (entity.remoteId == null) {
+            // Upload any newly attached local photos before pushing the note
+            val (uploadedImages, uploadAuthErr) = uploadPendingImages(endpoint, prefs.authToken, decodeImages(entity.imagesJson))
+            if (uploadAuthErr != null) {
+                preferences.recordSyncResult(null, uploadAuthErr)
+                return SyncOutcome.AuthError(uploadAuthErr)
+            }
+            val updatedEntity = entity.copy(imagesJson = json.encodeToString(uploadedImages))
+
+            // Ensure all labels exist in Kept's labels table so they appear in the WebApp sidebar
+            val resolvedLabels = resolveServerLabels(endpoint, prefs.authToken, decodeLabels(updatedEntity.labelsJson))
+            val dto = updatedEntity.toRemoteDto(uploadedImages, resolvedLabels)
+
+            val pushResult = if (updatedEntity.remoteId == null) {
                 api.createNote(endpoint, prefs.authToken, dto).map { created ->
                     noteDao.upsert(
-                        entity.copy(
+                        updatedEntity.copy(
                             remoteId = created.id,
-                            syncId = created.syncId.ifBlank { entity.syncId },
-                            sortOrder = if (created.sortOrder > 0.0) created.sortOrder.toLong() else entity.sortOrder,
-                            createdAt = created.createdAt.ifBlank { entity.createdAt },
-                            updatedAt = created.updatedAt.ifBlank { entity.updatedAt },
+                            syncId = created.syncId.ifBlank { updatedEntity.syncId },
+                            sortOrder = if (created.sortOrder > 0.0) created.sortOrder.toLong() else updatedEntity.sortOrder,
+                            createdAt = created.createdAt.ifBlank { updatedEntity.createdAt },
+                            updatedAt = created.updatedAt.ifBlank { updatedEntity.updatedAt },
                             dirty = false,
                         ),
                     )
                 }
             } else {
-                api.updateNote(endpoint, prefs.authToken, entity.remoteId, dto).map {
-                    noteDao.upsert(entity.copy(dirty = false))
+                api.updateNote(endpoint, prefs.authToken, updatedEntity.remoteId, dto).map {
+                    noteDao.upsert(updatedEntity.copy(dirty = false))
                 }
             }
 
@@ -283,8 +312,11 @@ class NotesRepository(
                     bodyText = NoteHtmlConverter.htmlToPlainText(remote.noteBody),
                     bodyHtml = remote.noteBody,
                     bgColor = remote.bgColor,
+                    bgImage = remote.bgImage,
+                    pattern = remote.pattern,
                     isChecklist = remote.isCbox,
                     checkBoxesJson = json.encodeToString(remote.parsedCheckboxes()),
+                    imagesJson = json.encodeToString(remote.parsedImages()),
                     labelsJson = json.encodeToString(remote.parsedLabels()),
                     binder = remote.binder,
                     pinned = remote.pinned,
@@ -315,6 +347,60 @@ class NotesRepository(
         SyncOutcome.Success(endpoint.routeLabel, bootstrap.notes.size)
     }
 
+    private suspend fun uploadPendingImages(
+        endpoint: ResolvedEndpoint,
+        token: String,
+        images: List<NoteImage>,
+    ): Pair<List<NoteImage>, String?> {
+        val result = mutableListOf<NoteImage>()
+        for (img in images) {
+            if (img.dataUrl.isNotBlank() || img.localPath.isBlank()) {
+                result.add(img)
+                continue
+            }
+            val file = File(img.localPath)
+            if (!file.exists()) continue
+            val mime = when (file.extension.lowercase()) {
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                "gif" -> "image/gif"
+                else -> "image/jpeg"
+            }
+            val upload = api.uploadImage(endpoint, token, file, mime)
+            upload.fold(
+                onSuccess = { resp ->
+                    result.add(
+                        img.copy(
+                            dataUrl = resp.url,
+                            name = resp.name.ifBlank { img.name.ifBlank { file.name } },
+                        ),
+                    )
+                },
+                onFailure = { ex ->
+                    if (ex is KeptAuthException) {
+                        return result to (ex.message ?: "Session expired")
+                    }
+                    // Keep unsynced local image for retry on next sync
+                    result.add(img)
+                },
+            )
+        }
+        return result to null
+    }
+
+    private suspend fun resolveServerLabels(
+        endpoint: ResolvedEndpoint,
+        token: String,
+        labelNames: List<String>,
+    ): List<KeptLabelWriteDto> = labelNames.map { name ->
+        val created = api.findOrCreateLabel(endpoint, token, name)
+        KeptLabelWriteDto(
+            id = created?.id,
+            name = created?.name?.ifBlank { name } ?: name,
+            added = true,
+        )
+    }
+
     private suspend fun triggerBackgroundSync() {
         val prefs = preferences.current()
         if (prefs.isSignedIn && prefs.autoSync) {
@@ -324,6 +410,9 @@ class NotesRepository(
 
     private fun decodeCheckboxes(raw: String): List<ChecklistItem> =
         runCatching { json.decodeFromString<List<ChecklistItem>>(raw) }.getOrDefault(emptyList())
+
+    private fun decodeImages(raw: String): List<NoteImage> =
+        runCatching { json.decodeFromString<List<NoteImage>>(raw) }.getOrDefault(emptyList())
 
     private fun decodeLabels(raw: String): List<String> =
         runCatching { json.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
@@ -336,8 +425,11 @@ class NotesRepository(
         bodyText = bodyText,
         bodyHtml = bodyHtml,
         bgColor = bgColor,
+        bgImage = bgImage,
+        pattern = pattern,
         isChecklist = isChecklist,
         checkBoxes = decodeCheckboxes(checkBoxesJson),
+        images = decodeImages(imagesJson),
         labels = decodeLabels(labelsJson),
         binder = binder,
         pinned = pinned,
@@ -351,15 +443,23 @@ class NotesRepository(
         pendingDelete = pendingDelete,
     )
 
-    private fun NoteEntity.toRemoteDto(): KeptNoteWriteDto = KeptNoteWriteDto(
+    private fun NoteEntity.toRemoteDto(
+        images: List<NoteImage>,
+        labels: List<KeptLabelWriteDto>,
+    ): KeptNoteWriteDto = KeptNoteWriteDto(
         id = remoteId,
         syncId = syncId,
         noteTitle = title,
         noteBody = bodyHtml.ifEmpty { NoteHtmlConverter.plainTextToHtml(bodyText) },
         bgColor = bgColor,
+        bgImage = bgImage,
+        pattern = pattern,
         checkBoxes = decodeCheckboxes(checkBoxesJson),
+        images = images
+            .filter { it.dataUrl.isNotBlank() && it.placement != "inline" }
+            .map { KeptImageWriteDto(id = it.id, dataUrl = it.dataUrl, name = it.name, placement = it.placement) },
         isCbox = isChecklist,
-        labels = decodeLabels(labelsJson).map { KeptLabelWriteDto(name = it, added = true) },
+        labels = labels,
         binder = binder,
         pinned = pinned,
         archived = archived,

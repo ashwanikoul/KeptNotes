@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Import notes from Memos (usememos/memos) into Kept Notes (ericerkz/kept).
+Import notes AND attached photos from Memos (usememos/memos) into Kept Notes (ericerkz/kept).
 
 Zero external dependencies (Python 3 stdlib only).
 
@@ -18,24 +18,31 @@ Supports TWO sources:
          --kept-url http://YOUR-NAS-IP:6767 \
          --kept-user YOUR_KEPT_USERNAME
 
-Add --dry-run to preview what will be imported without creating notes in Kept.
+Useful flags:
+  --dry-run            Preview memos & photo counts without modifying Kept.
+  --attach-photos-only Match memos with photos to existing Kept notes and attach
+                       missing photos without creating duplicate notes.
 """
 
 import argparse
+import base64
 import getpass
 import html
 import json
+import mimetypes
 import re
 import sqlite3
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 
 TAG_RE = re.compile(r"(?:^|\s)#([A-Za-z0-9_\-/]+)")
 CHECKLIST_RE = re.compile(r"^(\s*)[-*]\s+\[([ xX])\]\s+(.*)$")
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic"}
 
 
 def http_json(
@@ -52,7 +59,7 @@ def http_json(
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=25) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as e:
@@ -62,6 +69,101 @@ def http_json(
         except Exception:
             body = {"error": raw}
         return e.code, body
+
+
+def http_bytes(url: str, token: Optional[str] = None) -> Tuple[int, bytes, str]:
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            ctype = resp.headers.get("Content-Type", "application/octet-stream")
+            return resp.status, resp.read(), ctype
+    except urllib.error.HTTPError as e:
+        return e.code, b"", ""
+
+
+def upload_image_to_kept(
+    kept_url: str,
+    kept_token: str,
+    filename: str,
+    data: bytes,
+    mime_type: str,
+) -> Optional[Dict[str, Any]]:
+    boundary = f"----KeptImport{uuid.uuid4().hex}"
+    safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "") or "photo.jpg"
+    body = bytearray()
+    body.extend(f"--{boundary}\r\n".encode("utf-8"))
+    body.extend(
+        f'Content-Disposition: form-data; name="image"; filename="{safe_name}"\r\n'.encode("utf-8")
+    )
+    body.extend(f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8"))
+    body.extend(data)
+    body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+    req = urllib.request.Request(
+        f"{kept_url.rstrip('/')}/api/uploads/images",
+        data=bytes(body),
+        headers={
+            "Authorization": f"Bearer {kept_token}",
+            "Accept": "application/json",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else None
+    except urllib.error.HTTPError as e:
+        err = e.read().decode("utf-8", errors="replace")
+        print(f"  Image upload failed ({safe_name}, HTTP {e.code}): {err[:160]}", file=sys.stderr)
+        return None
+
+
+def is_image_attachment(att: Dict[str, Any]) -> bool:
+    mime = str(att.get("type") or att.get("mimeType") or "").lower()
+    if mime.startswith("image/"):
+        return True
+    fname = str(att.get("filename") or "").lower()
+    return any(fname.endswith(ext) for ext in IMAGE_EXTS)
+
+
+def download_memos_attachment(base_url: str, memos_token: str, att: Dict[str, Any]) -> Optional[Tuple[str, bytes, str]]:
+    filename = str(att.get("filename") or "photo.jpg")
+    mime = str(att.get("type") or att.get("mimeType") or "") or (mimetypes.guess_type(filename)[0] or "image/jpeg")
+
+    # Inline base64 content (some Memos API versions include this)
+    if att.get("content"):
+        try:
+            raw = base64.b64decode(att["content"])
+            if raw:
+                return filename, raw, mime
+        except Exception:
+            pass
+
+    base = base_url.rstrip("/")
+    candidates: List[str] = []
+    ext_link = str(att.get("externalLink") or "").strip()
+    if ext_link:
+        candidates.append(ext_link)
+    name = str(att.get("name") or "").strip().lstrip("/")
+    uid = str(att.get("uid") or "").strip()
+    encoded_fn = urllib.parse.quote(filename)
+    if name:
+        candidates.append(f"{base}/file/{name}/{encoded_fn}")
+        candidates.append(f"{base}/file/{name}")
+    if uid:
+        candidates.append(f"{base}/file/resources/{uid}/{encoded_fn}")
+        candidates.append(f"{base}/o/r/{uid}")
+
+    for url in candidates:
+        code, data, resp_mime = http_bytes(url, token=memos_token if url.startswith(base) else None)
+        if code == 200 and data:
+            final_mime = resp_mime.split(";")[0].strip() if resp_mime.startswith("image/") else mime
+            return filename, data, final_mime
+    return None
 
 
 def fetch_memos_from_api(base_url: str, token: str) -> List[Dict[str, Any]]:
@@ -77,11 +179,14 @@ def fetch_memos_from_api(base_url: str, token: str) -> List[Dict[str, Any]]:
                 continue
             seen_keys.add(key)
             state_str = str(m.get("state") or m.get("rowStatus") or "").upper()
+            raw_atts = m.get("attachments") or m.get("resources") or m.get("resourceList") or []
+            img_atts = [a for a in raw_atts if isinstance(a, dict) and is_image_attachment(a)]
             all_memos.append({
                 "content": m.get("content") or "",
                 "pinned": bool(m.get("pinned", False)),
                 "archived": forced_archived or state_str == "ARCHIVED",
                 "tags": m.get("tags") or [],
+                "attachments": img_atts,
             })
 
     def fetch_paginated(path: str, extra_params: Dict[str, str], forced_archived: bool = False) -> bool:
@@ -107,7 +212,6 @@ def fetch_memos_from_api(base_url: str, token: str) -> List[Dict[str, Any]]:
                 break
         return worked
 
-    # 1) Try latest Memos REST API (/api/memos) first, then /api/v1/memos
     for endpoint_path in ("/api/memos", "/api/v1/memos"):
         ok_normal = fetch_paginated(endpoint_path, {"state": "NORMAL"}, forced_archived=False)
         ok_archived = fetch_paginated(endpoint_path, {"state": "ARCHIVED"}, forced_archived=True)
@@ -116,10 +220,14 @@ def fetch_memos_from_api(base_url: str, token: str) -> List[Dict[str, Any]]:
         if all_memos:
             break
 
-    # 2) If still empty, check current user via /api/v1/auth/status or /api/v1/auth/me and query /api/v1/users/{id}/memos
     if not all_memos:
         for auth_path in ("/api/v1/auth/status", "/api/v1/auth/me"):
-            code, body = http_json("POST" if auth_path.endswith("status") else "GET", f"{base}{auth_path}", payload={} if auth_path.endswith("status") else None, token=token)
+            code, body = http_json(
+                "POST" if auth_path.endswith("status") else "GET",
+                f"{base}{auth_path}",
+                payload={} if auth_path.endswith("status") else None,
+                token=token,
+            )
             if code == 200 and isinstance(body, dict):
                 user_obj = body.get("user") if isinstance(body.get("user"), dict) else body
                 user_name = user_obj.get("name") or ""
@@ -130,7 +238,6 @@ def fetch_memos_from_api(base_url: str, token: str) -> List[Dict[str, Any]]:
                     fetch_paginated(f"/api/v1/{user_name}/memos", {"state": "ARCHIVED"}, forced_archived=True)
                     break
 
-    # 3) Fallback: older Memos API (/api/v1/memo)
     if not all_memos:
         for row_status in ("NORMAL", "ARCHIVED"):
             url = f"{base}/api/v1/memo?rowStatus={row_status}"
@@ -156,7 +263,7 @@ def fetch_memos_from_sqlite(db_path: str) -> List[Dict[str, Any]]:
         status_col = "row_status" if "row_status" in cols else None
         pinned_col = "pinned" if "pinned" in cols else None
 
-        select_parts = ["content"]
+        select_parts = ["id", "content"]
         if status_col:
             select_parts.append(status_col)
         if pinned_col:
@@ -175,6 +282,7 @@ def fetch_memos_from_sqlite(db_path: str) -> List[Dict[str, Any]]:
                 "pinned": pinned,
                 "archived": archived,
                 "tags": [],
+                "attachments": [],
             })
         return memos
     finally:
@@ -185,14 +293,12 @@ def convert_memo_to_kept_note(memo: Dict[str, Any]) -> Dict[str, Any]:
     raw = (memo.get("content") or "").replace("\r\n", "\n").strip()
     lines = raw.split("\n")
 
-    # Extract #tags into Kept labels
     found_tags = list(memo.get("tags") or [])
     for match in TAG_RE.finditer(raw):
         tag = match.group(1).strip("/")
         if tag and tag not in found_tags:
             found_tags.append(tag)
 
-    # Use leading `# Heading` or `## Heading` as the note title if present
     title = ""
     if lines:
         heading_match = re.match(r"^\s*#{1,3}\s+(.*)$", lines[0])
@@ -202,7 +308,6 @@ def convert_memo_to_kept_note(memo: Dict[str, Any]) -> Dict[str, Any]:
             while lines and not lines[0].strip():
                 lines = lines[1:]
 
-    # Detect if remaining non-empty lines are mostly markdown checklist items
     non_empty = [ln for ln in lines if ln.strip()]
     checklist_matches = [CHECKLIST_RE.match(ln) for ln in non_empty]
     is_checklist = bool(non_empty) and all(m is not None for m in checklist_matches)
@@ -220,19 +325,18 @@ def convert_memo_to_kept_note(memo: Dict[str, Any]) -> Dict[str, Any]:
                 "done": done,
                 "indentLevel": indent,
             })
-        kept_labels = [{"name": tag, "added": True} for tag in found_tags]
         return {
             "noteTitle": title,
             "noteBody": "",
             "isCbox": True,
             "checkBoxes": check_boxes,
-            "labels": kept_labels,
+            "images": [],
+            "labels": [{"name": tag, "added": True} for tag in found_tags],
             "pinned": bool(memo.get("pinned", False)),
             "archived": bool(memo.get("archived", False)),
             "trashed": False,
         }
 
-    # Regular note: convert lines to Kept's <p>...</p> HTML
     html_parts = []
     for ln in lines:
         if ln == "":
@@ -245,6 +349,7 @@ def convert_memo_to_kept_note(memo: Dict[str, Any]) -> Dict[str, Any]:
         "noteBody": "".join(html_parts),
         "isCbox": False,
         "checkBoxes": [],
+        "images": [],
         "labels": [{"name": tag, "added": True} for tag in found_tags],
         "pinned": bool(memo.get("pinned", False)),
         "archived": bool(memo.get("archived", False)),
@@ -265,8 +370,29 @@ def login_kept(kept_url: str, username: str, password: str, totp: Optional[str])
     return body["token"]
 
 
+def resolve_kept_labels(kept_url: str, token: str, labels: List[Dict[str, Any]], cache: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    resolved = []
+    for lbl in labels:
+        name = str(lbl.get("name") or "").strip()
+        if not name:
+            continue
+        key = name.lower()
+        if key not in cache:
+            code, resp = http_json("POST", f"{kept_url.rstrip('/')}/api/labels/find-or-create", payload={"name": name}, token=token)
+            if code in (200, 201) and isinstance(resp, dict) and resp.get("id"):
+                cache[key] = {"id": resp["id"], "name": resp.get("name") or name, "added": True}
+            else:
+                cache[key] = {"name": name, "added": True}
+        resolved.append(cache[key])
+    return resolved
+
+
+def strip_html(s: str) -> str:
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s or ""))).strip().lower()
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Import Memos notes into Kept Notes")
+    parser = argparse.ArgumentParser(description="Import Memos notes and photos into Kept Notes")
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--memos-url", help="Memos server URL (e.g. http://YOUR-NAS-IP:5230)")
     src.add_argument("--memos-db", help="Path to local Memos SQLite DB (e.g. memos_prod.db)")
@@ -275,7 +401,12 @@ def main() -> int:
     parser.add_argument("--kept-user", required=True, help="Kept username")
     parser.add_argument("--kept-password", help="Kept password (prompted securely if omitted)")
     parser.add_argument("--totp", help="Optional Kept 2FA code")
-    parser.add_argument("--dry-run", action="store_true", help="Preview memos without importing")
+    parser.add_argument("--dry-run", action="store_true", help="Preview memos and photo counts without importing")
+    parser.add_argument(
+        "--attach-photos-only",
+        action="store_true",
+        help="Match memos that have photos to existing Kept notes and attach missing photos without creating duplicates",
+    )
     args = parser.parse_args()
 
     if args.memos_url:
@@ -288,29 +419,115 @@ def main() -> int:
         print(f"Reading memos from SQLite database {args.memos_db} ...")
         memos = fetch_memos_from_sqlite(args.memos_db)
 
-    print(f"Found {len(memos)} memo(s).")
+    total_photos = sum(len(m.get("attachments") or []) for m in memos)
+    print(f"Found {len(memos)} memo(s) with {total_photos} attached photo(s).")
     if not memos:
         return 0
 
-    converted = [convert_memo_to_kept_note(m) for m in memos]
+    converted = [(m, convert_memo_to_kept_note(m)) for m in memos]
 
     if args.dry_run:
-        for i, note in enumerate(converted, start=1):
+        for i, (m, note) in enumerate(converted, start=1):
             kind = "checklist" if note["isCbox"] else "note"
+            photos = len(m.get("attachments") or [])
+            if args.attach_photos_only and photos == 0:
+                continue
             preview = note["noteTitle"] or (
-                note["checkBoxes"][0]["data"] if note["checkBoxes"] else note["noteBody"][:60]
+                note["checkBoxes"][0]["data"] if note["checkBoxes"] else strip_html(note["noteBody"])[:60]
             )
-            print(f"  [{i}] ({kind}) labels={note['labels']} pinned={note['pinned']} archived={note['archived']} :: {preview}")
-        print("Dry run complete — no notes were created.")
+            print(f"  [{i}] ({kind}) photos={photos} labels={[l['name'] for l in note['labels']]} :: {preview}")
+        print("Dry run complete — no changes were made to Kept.")
         return 0
 
     password = args.kept_password or getpass.getpass(f"Kept password for {args.kept_user}: ")
     token = login_kept(args.kept_url, args.kept_user, password, args.totp)
+    label_cache: Dict[str, Dict[str, Any]] = {}
+
+    if args.attach_photos_only:
+        code, snap = http_json("GET", f"{args.kept_url.rstrip('/')}/api/sync/bootstrap", token=token)
+        if code != 200 or not isinstance(snap, dict):
+            print(f"Failed to load existing Kept notes (HTTP {code})", file=sys.stderr)
+            return 1
+        existing_notes = snap.get("notes") or []
+        updated = 0
+        uploaded_count = 0
+        for m, note in converted:
+            atts = m.get("attachments") or []
+            if not atts:
+                continue
+            target_title = note["noteTitle"].strip().lower()
+            target_body = strip_html(note["noteBody"])
+            match = None
+            for en in existing_notes:
+                et = str(en.get("noteTitle") or "").strip().lower()
+                eb = strip_html(str(en.get("noteBody") or ""))
+                if target_title and et == target_title:
+                    match = en
+                    break
+                if target_body and target_body[:40] in eb:
+                    match = en
+                    break
+            if not match:
+                continue
+            existing_imgs = list(match.get("images") or [])
+            existing_names = {str(img.get("name") or "") for img in existing_imgs if isinstance(img, dict)}
+            added_any = False
+            for att in atts:
+                dl = download_memos_attachment(args.memos_url, args.memos_token, att)
+                if not dl:
+                    continue
+                fname, raw_bytes, mime = dl
+                if fname in existing_names:
+                    continue
+                up = upload_image_to_kept(args.kept_url, token, fname, raw_bytes, mime)
+                if up and up.get("url"):
+                    existing_imgs.append({
+                        "id": f"memos-{uuid.uuid4().hex[:10]}",
+                        "dataUrl": up["url"],
+                        "name": up.get("name") or fname,
+                        "placement": "top",
+                    })
+                    uploaded_count += 1
+                    added_any = True
+            if added_any:
+                put_code, put_resp = http_json(
+                    "PUT",
+                    f"{args.kept_url.rstrip('/')}/api/notes/{match['id']}",
+                    payload={"images": existing_imgs},
+                    token=token,
+                )
+                if put_code in (200, 204):
+                    updated += 1
+                else:
+                    print(f"  Failed updating note #{match['id']} (HTTP {put_code}): {put_resp}", file=sys.stderr)
+        print(f"Done! Attached {uploaded_count} photo(s) across {updated} existing Kept note(s).")
+        return 0
 
     imported = 0
+    uploaded_photos = 0
     failed = 0
     kept_endpoint = f"{args.kept_url.rstrip('/')}/api/notes"
-    for idx, note in enumerate(converted, start=1):
+    for idx, (m, note) in enumerate(converted, start=1):
+        note["labels"] = resolve_kept_labels(args.kept_url, token, note["labels"], label_cache)
+        atts = m.get("attachments") or []
+        if atts and args.memos_url and args.memos_token:
+            imgs = []
+            for att in atts:
+                dl = download_memos_attachment(args.memos_url, args.memos_token, att)
+                if not dl:
+                    continue
+                fname, raw_bytes, mime = dl
+                up = upload_image_to_kept(args.kept_url, token, fname, raw_bytes, mime)
+                if up and up.get("url"):
+                    imgs.append({
+                        "id": f"memos-{uuid.uuid4().hex[:10]}",
+                        "dataUrl": up["url"],
+                        "name": up.get("name") or fname,
+                        "placement": "top",
+                    })
+                    uploaded_photos += 1
+            note["images"] = imgs
+
         code, resp = http_json("POST", kept_endpoint, payload=note, token=token)
         if code in (200, 201):
             imported += 1
@@ -318,7 +535,7 @@ def main() -> int:
             failed += 1
             print(f"  Failed memo #{idx} (HTTP {code}): {resp}", file=sys.stderr)
 
-    print(f"Done! Imported {imported}/{len(converted)} notes into Kept ({failed} failed).")
+    print(f"Done! Imported {imported}/{len(converted)} notes and {uploaded_photos} photo(s) into Kept ({failed} failed).")
     return 0 if failed == 0 else 1
 
 

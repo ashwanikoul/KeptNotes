@@ -26,6 +26,15 @@ class KeptNotesUnitTest {
     }
 
     @Test
+    fun plainTextToHtml_preservesInlineImages() {
+        val originalHtml = "<p>Old text</p><p><img src=\"/api/uploads/images/photo-123.jpg\"></p>"
+        val updated = NoteHtmlConverter.plainTextToHtml("New text", preserveInlineImgHtmlFrom = originalHtml)
+        assertTrue(updated.contains("<p>New text</p>"))
+        assertTrue(updated.contains("/api/uploads/images/photo-123.jpg"))
+        assertEquals(listOf("/api/uploads/images/photo-123.jpg"), NoteHtmlConverter.extractInlineImageUrls(updated))
+    }
+
+    @Test
     fun colorPalette_detectsDarkAndDefaultColors() {
         assertNull(KeptColorPalette.parseHexColor(""))
         assertNull(KeptColorPalette.parseHexColor("#ffffff"))
@@ -47,8 +56,11 @@ class KeptNotesUnitTest {
                   "id": 42,
                   "syncId": "note-abc-123",
                   "noteTitle": "Groceries",
-                  "noteBody": "<p>Weekly run</p>",
+                  "noteBody": "<p>Weekly run</p><p><img src=\"/api/uploads/images/inline-pic.png\"></p>",
                   "bgColor": "#fff8b8",
+                  "images": [
+                    {"id": "img-1", "dataUrl": "/api/uploads/images/attached-pic.jpg", "name": "receipt.jpg", "placement": "top"}
+                  ],
                   "isCbox": true,
                   "checkBoxes": [
                     {"id": 1, "data": "Coffee", "done": false, "indentLevel": 0},
@@ -82,5 +94,9 @@ class KeptNotesUnitTest {
         assertTrue(boxes[1].done)
         assertEquals(1, boxes[1].indentLevel)
         assertEquals(listOf("Home", "Shopping"), note.parsedLabels())
+        val imgs = note.parsedImages()
+        assertEquals(2, imgs.size)
+        assertEquals("/api/uploads/images/attached-pic.jpg", imgs[0].dataUrl)
+        assertEquals("/api/uploads/images/inline-pic.png", imgs[1].dataUrl)
     }
 }

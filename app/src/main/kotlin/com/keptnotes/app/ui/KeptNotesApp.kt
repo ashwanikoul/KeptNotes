@@ -78,6 +78,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.keptnotes.app.data.remote.NoteImageCache
 import com.keptnotes.app.domain.model.KeptColorPalette
 import com.keptnotes.app.domain.model.KeptNote
 import com.keptnotes.app.ui.theme.KeptNotesTheme
@@ -336,6 +337,7 @@ private fun NotesListHome(
                             items(pinned, key = { it.localId }) { note ->
                                 NoteCard(
                                     note = note,
+                                    imageCache = viewModel.imageCache,
                                     onClick = { viewModel.openNote(note.localId) },
                                     onToggleChecklistItem = { itemId ->
                                         viewModel.toggleChecklistItem(note.localId, itemId)
@@ -353,6 +355,7 @@ private fun NotesListHome(
                         items(displayOthers, key = { it.localId }) { note ->
                             NoteCard(
                                 note = note,
+                                imageCache = viewModel.imageCache,
                                 onClick = { viewModel.openNote(note.localId) },
                                 onToggleChecklistItem = { itemId ->
                                     viewModel.toggleChecklistItem(note.localId, itemId)
@@ -464,6 +467,7 @@ private fun SectionHeader(title: String) {
 @Composable
 private fun NoteCard(
     note: KeptNote,
+    imageCache: NoteImageCache,
     onClick: () -> Unit,
     onToggleChecklistItem: (Long) -> Unit,
 ) {
@@ -490,7 +494,39 @@ private fun NoteCard(
         color = cardBg,
         border = BorderStroke(1.dp, borderColor),
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column {
+            if (!note.locked && note.images.isNotEmpty()) {
+                val previewImages = note.images.take(3)
+                if (previewImages.size == 1) {
+                    NotePhotoThumbnail(
+                        image = previewImages.first(),
+                        imageCache = imageCache,
+                        maxDimension = 640,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(140.dp),
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(110.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        previewImages.forEach { img ->
+                            NotePhotoThumbnail(
+                                image = img,
+                                imageCache = imageCache,
+                                maxDimension = 480,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(110.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            Column(modifier = Modifier.padding(14.dp)) {
             if (note.title.isNotBlank() || note.pinned || note.locked || note.dirty) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -610,6 +646,7 @@ private fun NoteCard(
                     }
                 }
             }
+        }
         }
     }
 }

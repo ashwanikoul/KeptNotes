@@ -1,6 +1,8 @@
 package com.keptnotes.app.data.remote
 
 import com.keptnotes.app.domain.model.ChecklistItem
+import com.keptnotes.app.domain.model.NoteHtmlConverter
+import com.keptnotes.app.domain.model.NoteImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -14,9 +16,12 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import java.io.DataOutputStream
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.UUID
 import java.util.zip.GZIPInputStream
 
 @Serializable
@@ -43,8 +48,31 @@ data class KeptLoginResponse(
 
 @Serializable
 data class KeptLabelWriteDto(
+    val id: Long? = null,
     val name: String,
     val added: Boolean = true,
+)
+
+@Serializable
+data class KeptLabelResponse(
+    val id: Long = 0L,
+    val name: String = "",
+)
+
+@Serializable
+data class KeptImageWriteDto(
+    val id: String,
+    val dataUrl: String,
+    val name: String = "",
+    val placement: String = "top",
+)
+
+@Serializable
+data class KeptImageUploadResponse(
+    val url: String = "",
+    val name: String = "",
+    val size: Long = 0L,
+    val type: String = "",
 )
 
 @Serializable
@@ -54,7 +82,10 @@ data class KeptNoteWriteDto(
     val noteTitle: String = "",
     val noteBody: String = "",
     val bgColor: String = "",
+    val bgImage: String = "",
+    val pattern: String = "",
     val checkBoxes: List<ChecklistItem> = emptyList(),
+    val images: List<KeptImageWriteDto> = emptyList(),
     val isCbox: Boolean = false,
     val labels: List<KeptLabelWriteDto> = emptyList(),
     val binder: String = "",
@@ -74,7 +105,10 @@ data class KeptNoteReadDto(
     val noteTitle: String = "",
     val noteBody: String = "",
     val bgColor: String = "",
+    val bgImage: String = "",
+    val pattern: String = "",
     val checkBoxes: List<JsonElement> = emptyList(),
+    val images: List<JsonElement> = emptyList(),
     val isCbox: Boolean = false,
     val labels: List<JsonElement> = emptyList(),
     val binder: String = "",
@@ -112,6 +146,37 @@ data class KeptNoteReadDto(
             done = doneVal,
             indentLevel = indentVal.coerceIn(0, 3),
         )
+    }
+
+    fun parsedImages(): List<NoteImage> {
+        val fromArray = images.mapIndexedNotNull { idx, elem ->
+            when (elem) {
+                is JsonPrimitive -> {
+                    val url = elem.contentOrNull?.trim().orEmpty()
+                    if (url.isEmpty()) null else NoteImage(id = "img-$idx", dataUrl = url)
+                }
+                is JsonObject -> {
+                    val url = elem["dataUrl"]?.jsonPrimitive?.contentOrNull?.trim()
+                        ?: elem["url"]?.jsonPrimitive?.contentOrNull?.trim()
+                        ?: ""
+                    if (url.isEmpty()) null
+                    else NoteImage(
+                        id = elem["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "img-$idx",
+                        dataUrl = url,
+                        name = elem["name"]?.jsonPrimitive?.contentOrNull ?: "",
+                        placement = elem["placement"]?.jsonPrimitive?.contentOrNull ?: "top",
+                    )
+                }
+                else -> null
+            }
+        }
+        val existingUrls = fromArray.map { it.dataUrl }.toSet()
+        val fromBody = NoteHtmlConverter.extractInlineImageUrls(noteBody)
+            .filter { it !in existingUrls }
+            .mapIndexed { idx, url ->
+                NoteImage(id = "inline-$idx", dataUrl = url, placement = "inline")
+            }
+        return fromArray + fromBody
     }
 }
 
@@ -157,10 +222,6 @@ class KeptApiClient {
         }
     }
 
-    /**
-     * Resolves the first reachable Kept NAS endpoint (trying the last working route first,
-     * then failing over between LAN and Tailscale).
-     */
     suspend fun resolveReachableEndpoint(
         lanUrl: String,
         tailscaleUrl: String,
@@ -243,10 +304,7 @@ class KeptApiClient {
             try {
                 val (code, body) = request("GET", "${endpoint.baseUrl}/api/sync/bootstrap", null, token)
                 when (code) {
-                    in 200..299 -> {
-                        val parsed = json.decodeFromString<KeptBootstrapResponse>(body)
-                        Result.success(parsed)
-                    }
+                    in 200..299 -> Result.success(json.decodeFromString<KeptBootstrapResponse>(body))
                     401 -> Result.failure(KeptAuthException("Session expired. Please sign in again."))
                     else -> Result.failure(IOException(parseError(body) ?: "Sync pull failed (HTTP $code)"))
                 }
@@ -254,6 +312,90 @@ class KeptApiClient {
                 Result.failure(KeptOfflineException("Sync pull failed: ${e.message}", e))
             }
         }
+
+    suspend fun findOrCreateLabel(endpoint: ResolvedEndpoint, token: String, name: String): KeptLabelResponse? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = json.encodeToString(mapOf("name" to name))
+                val (code, body) = request("POST", "${endpoint.baseUrl}/api/labels/find-or-create", payload, token)
+                if (code in 200..299) json.decodeFromString<KeptLabelResponse>(body) else null
+            }.getOrNull()
+        }
+
+    suspend fun uploadImage(
+        endpoint: ResolvedEndpoint,
+        token: String,
+        file: File,
+        mimeType: String = "image/jpeg",
+    ): Result<KeptImageUploadResponse> = withContext(Dispatchers.IO) {
+        val boundary = "----KeptNotesBoundary${UUID.randomUUID().toString().replace("-", "")}"
+        val conn = (URL("${endpoint.baseUrl}/api/uploads/images").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 8000
+            readTimeout = 30000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+        }
+        try {
+            val safeName = file.name.ifBlank { "photo.jpg" }
+            DataOutputStream(conn.outputStream).use { out ->
+                out.writeBytes("--$boundary\r\n")
+                out.writeBytes("Content-Disposition: form-data; name=\"image\"; filename=\"$safeName\"\r\n")
+                out.writeBytes("Content-Type: $mimeType\r\n\r\n")
+                file.inputStream().use { input -> input.copyTo(out) }
+                out.writeBytes("\r\n--$boundary--\r\n")
+                out.flush()
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            when (code) {
+                in 200..299 -> Result.success(json.decodeFromString<KeptImageUploadResponse>(body))
+                401 -> Result.failure(KeptAuthException("Session expired. Please sign in again."))
+                else -> Result.failure(IOException(parseError(body) ?: "Image upload failed (HTTP $code)"))
+            }
+        } catch (e: Exception) {
+            Result.failure(KeptOfflineException("Image upload failed: ${e.message}", e))
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun downloadImageBytes(
+        endpoint: ResolvedEndpoint,
+        token: String,
+        imageUrl: String,
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        val fullUrl = when {
+            imageUrl.startsWith("http://", ignoreCase = true) ||
+                imageUrl.startsWith("https://", ignoreCase = true) -> imageUrl
+            imageUrl.startsWith("/") -> "${endpoint.baseUrl}$imageUrl"
+            else -> "${endpoint.baseUrl}/$imageUrl"
+        }
+        val conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 6000
+            readTimeout = 20000
+            if (token.isNotBlank()) {
+                setRequestProperty("Authorization", "Bearer $token")
+            }
+        }
+        try {
+            val code = conn.responseCode
+            if (code in 200..299) {
+                val bytes = conn.inputStream.use { it.readBytes() }
+                Result.success(bytes)
+            } else {
+                Result.failure(IOException("Image download failed (HTTP $code)"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            conn.disconnect()
+        }
+    }
 
     suspend fun createNote(endpoint: ResolvedEndpoint, token: String, note: KeptNoteWriteDto): Result<KeptNoteReadDto> =
         withContext(Dispatchers.IO) {

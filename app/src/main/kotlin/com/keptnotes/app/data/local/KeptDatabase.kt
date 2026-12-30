@@ -8,6 +8,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "notes")
@@ -19,8 +21,11 @@ data class NoteEntity(
     val bodyText: String = "",
     val bodyHtml: String = "",
     val bgColor: String = "",
+    val bgImage: String = "",
+    val pattern: String = "",
     val isChecklist: Boolean = false,
     val checkBoxesJson: String = "[]",
+    val imagesJson: String = "[]",
     val labelsJson: String = "[]",
     val binder: String = "",
     val pinned: Boolean = false,
@@ -69,9 +74,19 @@ interface NoteDao {
 
 @Database(
     entities = [NoteEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class KeptDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
+
+    companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE notes ADD COLUMN bgImage TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE notes ADD COLUMN pattern TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE notes ADD COLUMN imagesJson TEXT NOT NULL DEFAULT '[]'")
+            }
+        }
+    }
 }

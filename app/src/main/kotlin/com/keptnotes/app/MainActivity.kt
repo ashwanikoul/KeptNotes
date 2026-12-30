@@ -23,6 +23,7 @@ class MainActivity : ComponentActivity() {
             repository = app.notesRepository,
             preferences = app.preferencesRepository,
             api = app.apiClient,
+            imageCache = app.imageCache,
         )
         viewModel = ViewModelProvider(this, factory)[NotesViewModel::class.java]
 

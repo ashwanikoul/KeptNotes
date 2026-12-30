@@ -11,6 +11,15 @@ data class ChecklistItem(
     val indentLevel: Int = 0,
 )
 
+@Serializable
+data class NoteImage(
+    val id: String,
+    val dataUrl: String = "",
+    val name: String = "",
+    val placement: String = "top",
+    val localPath: String = "",
+)
+
 data class KeptNote(
     val localId: String,
     val remoteId: Long? = null,
@@ -19,8 +28,11 @@ data class KeptNote(
     val bodyText: String = "",
     val bodyHtml: String = "",
     val bgColor: String = "",
+    val bgImage: String = "",
+    val pattern: String = "",
     val isChecklist: Boolean = false,
     val checkBoxes: List<ChecklistItem> = emptyList(),
+    val images: List<NoteImage> = emptyList(),
     val labels: List<String> = emptyList(),
     val binder: String = "",
     val pinned: Boolean = false,
@@ -96,7 +108,16 @@ object KeptColorPalette {
 object NoteHtmlConverter {
     private val blockBreakRegex = Regex("</(p|div|li|h[1-6]|blockquote|pre)>|<br\\s*/?>", RegexOption.IGNORE_CASE)
     private val tagRegex = Regex("<[^>]+>")
+    private val imgTagRegex = Regex("<img\\b[^>]*>", RegexOption.IGNORE_CASE)
+    private val imgSrcRegex = Regex("src\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
     private val multiNewlineRegex = Regex("\\n{3,}")
+
+    fun extractInlineImageUrls(html: String): List<String> {
+        if (html.isBlank()) return emptyList()
+        return imgTagRegex.findAll(html).mapNotNull { match ->
+            imgSrcRegex.find(match.value)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+        }.distinct().toList()
+    }
 
     fun htmlToPlainText(html: String): String {
         if (html.isBlank()) return ""
@@ -113,16 +134,23 @@ object NoteHtmlConverter {
         return multiNewlineRegex.replace(decoded, "\n\n").trim()
     }
 
-    fun plainTextToHtml(plain: String): String {
-        if (plain.isBlank()) return ""
-        val escaped = plain
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-        return escaped
-            .split("\n")
-            .joinToString("") { line ->
-                if (line.isEmpty()) "<p><br></p>" else "<p>$line</p>"
-            }
+    fun plainTextToHtml(plain: String, preserveInlineImgHtmlFrom: String = ""): String {
+        val textHtml = if (plain.isBlank()) {
+            ""
+        } else {
+            val escaped = plain
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            escaped
+                .split("\n")
+                .joinToString("") { line ->
+                    if (line.isEmpty()) "<p><br></p>" else "<p>$line</p>"
+                }
+        }
+        if (preserveInlineImgHtmlFrom.isBlank()) return textHtml
+        val preservedImgs = imgTagRegex.findAll(preserveInlineImgHtmlFrom).map { it.value }.toList()
+        if (preservedImgs.isEmpty()) return textHtml
+        return textHtml + preservedImgs.joinToString("") { "<p>$it</p>" }
     }
 }

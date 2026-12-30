@@ -2,6 +2,9 @@ package com.keptnotes.app.ui
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.FormatIndentDecrease
 import androidx.compose.material.icons.automirrored.outlined.FormatIndentIncrease
+import androidx.compose.material.icons.automirrored.outlined.Label
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Check
@@ -39,7 +43,7 @@ import androidx.compose.material.icons.outlined.CheckBox
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DeleteForever
-import androidx.compose.material.icons.outlined.Label
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.RestoreFromTrash
@@ -67,6 +71,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,6 +84,22 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.keptnotes.app.domain.model.ChecklistItem
 import com.keptnotes.app.domain.model.KeptColorPalette
+import com.keptnotes.app.domain.model.NoteImage
+import kotlinx.coroutines.launch
+
+private data class EditorSnapshot(
+    val title: String,
+    val bodyText: String,
+    val bgColor: String,
+    val isChecklist: Boolean,
+    val checkBoxes: List<ChecklistItem>,
+    val images: List<NoteImage>,
+    val labels: List<String>,
+    val binder: String,
+    val pinned: Boolean,
+    val archived: Boolean,
+    val trashed: Boolean,
+)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -91,12 +112,16 @@ fun NoteEditorScreen(
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var loaded by remember(localId) { mutableStateOf(localId == null) }
+    var initialSnapshot by remember(localId) { mutableStateOf<EditorSnapshot?>(null) }
     var title by remember(localId) { mutableStateOf(prefillTitle) }
     var bodyText by remember(localId) { mutableStateOf(prefillBody) }
     var bgColor by remember(localId) { mutableStateOf("") }
     var isChecklist by remember(localId) { mutableStateOf(initialChecklist) }
     val checkBoxes = remember(localId) { mutableStateListOf<ChecklistItem>() }
+    val images = remember(localId) { mutableStateListOf<NoteImage>() }
     val labels = remember(localId) { mutableStateListOf<String>() }
     var binder by remember(localId) { mutableStateOf("") }
     var pinned by remember(localId) { mutableStateOf(false) }
@@ -107,6 +132,22 @@ fun NoteEditorScreen(
     var showColorSheet by remember { mutableStateOf(false) }
     var showLabelDialog by remember { mutableStateOf(false) }
     var newLabelInput by remember { mutableStateOf("") }
+    var fullScreenPhoto by remember { mutableStateOf<NoteImage?>(null) }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch {
+                for (uri in uris) {
+                    val imported = viewModel.importPickedPhoto(uri)
+                    if (imported != null) {
+                        images.add(imported)
+                    }
+                }
+            }
+        }
+    }
 
     LaunchedEffect(localId) {
         if (localId != null) {
@@ -118,6 +159,8 @@ fun NoteEditorScreen(
                 isChecklist = existing.isChecklist
                 checkBoxes.clear()
                 checkBoxes.addAll(existing.checkBoxes)
+                images.clear()
+                images.addAll(existing.images)
                 labels.clear()
                 labels.addAll(existing.labels)
                 binder = existing.binder
@@ -125,6 +168,19 @@ fun NoteEditorScreen(
                 archived = existing.archived
                 trashed = existing.trashed
                 locked = existing.locked
+                initialSnapshot = EditorSnapshot(
+                    title = existing.title,
+                    bodyText = existing.bodyText,
+                    bgColor = existing.bgColor,
+                    isChecklist = existing.isChecklist,
+                    checkBoxes = existing.checkBoxes,
+                    images = existing.images,
+                    labels = existing.labels,
+                    binder = existing.binder,
+                    pinned = existing.pinned,
+                    archived = existing.archived,
+                    trashed = existing.trashed,
+                )
             }
             loaded = true
         } else if (initialChecklist && checkBoxes.isEmpty()) {
@@ -132,21 +188,41 @@ fun NoteEditorScreen(
         }
     }
 
+    fun currentSnapshot(): EditorSnapshot = EditorSnapshot(
+        title = title,
+        bodyText = bodyText,
+        bgColor = bgColor,
+        isChecklist = isChecklist,
+        checkBoxes = checkBoxes.toList(),
+        images = images.toList(),
+        labels = labels.toList(),
+        binder = binder,
+        pinned = pinned,
+        archived = archived,
+        trashed = trashed,
+    )
+
     fun persistAndClose() {
         if (loaded && !locked) {
-            viewModel.saveNote(
-                localId = localId,
-                title = title,
-                bodyText = bodyText,
-                bgColor = bgColor,
-                isChecklist = isChecklist,
-                checkBoxes = checkBoxes.toList(),
-                labels = labels.toList(),
-                binder = binder,
-                pinned = pinned,
-                archived = archived,
-                trashed = trashed,
-            )
+            val snap = currentSnapshot()
+            // Only save & mark dirty if this is a new note OR something actually changed!
+            val changed = localId == null || initialSnapshot == null || snap != initialSnapshot
+            if (changed) {
+                viewModel.saveNote(
+                    localId = localId,
+                    title = snap.title,
+                    bodyText = snap.bodyText,
+                    bgColor = snap.bgColor,
+                    isChecklist = snap.isChecklist,
+                    checkBoxes = snap.checkBoxes,
+                    images = snap.images,
+                    labels = snap.labels,
+                    binder = snap.binder,
+                    pinned = snap.pinned,
+                    archived = snap.archived,
+                    trashed = snap.trashed,
+                )
+            }
         }
         onClose()
     }
@@ -237,6 +313,15 @@ fun NoteEditorScreen(
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            IconButton(
+                                onClick = {
+                                    photoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                    )
+                                },
+                            ) {
+                                Icon(Icons.Outlined.Image, contentDescription = "Attach photo", tint = textColor)
+                            }
                             IconButton(onClick = {
                                 if (!isChecklist) {
                                     val lines = bodyText.split("\n").filter { it.isNotBlank() }
@@ -265,7 +350,7 @@ fun NoteEditorScreen(
                                 Icon(Icons.Outlined.Palette, contentDescription = "Note color", tint = textColor)
                             }
                             IconButton(onClick = { showLabelDialog = true }) {
-                                Icon(Icons.Outlined.Label, contentDescription = "Labels", tint = textColor)
+                                Icon(Icons.AutoMirrored.Outlined.Label, contentDescription = "Labels", tint = textColor)
                             }
                             Spacer(Modifier.weight(1f))
                             IconButton(onClick = {
@@ -315,6 +400,48 @@ fun NoteEditorScreen(
                     color = secondaryText,
                 )
                 return@Column
+            }
+
+            if (images.isNotEmpty()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 16.dp),
+                ) {
+                    items(images, key = { "${it.id}_${it.dataUrl}_${it.localPath}" }) { img ->
+                        Box(
+                            modifier = Modifier
+                                .size(width = 220.dp, height = 165.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { fullScreenPhoto = img },
+                        ) {
+                            NotePhotoThumbnail(
+                                image = img,
+                                imageCache = viewModel.imageCache,
+                                maxDimension = 960,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            if (!trashed && img.placement != "inline") {
+                                IconButton(
+                                    onClick = { images.remove(img) },
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(6.dp)
+                                        .size(28.dp)
+                                        .background(Color.Black.copy(alpha = 0.58f), CircleShape),
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Close,
+                                        contentDescription = "Remove photo",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             Box(modifier = Modifier.fillMaxWidth()) {
@@ -479,6 +606,14 @@ fun NoteEditorScreen(
                 }
             }
         }
+    }
+
+    fullScreenPhoto?.let { img ->
+        FullScreenPhotoDialog(
+            image = img,
+            imageCache = viewModel.imageCache,
+            onDismiss = { fullScreenPhoto = null },
+        )
     }
 
     if (showColorSheet) {
