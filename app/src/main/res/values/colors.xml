@@ -1,3 +1,5 @@
 <resources>
     <color name="ic_launcher_bg">#FFCC33</color>
+    <color name="ic_launcher_bg_light">#FFCC33</color>
+    <color name="ic_launcher_bg_dark">#1E1E1E</color>
 </resources>

@@ -1,5 +1,6 @@
 package com.keptnotes.app.ui
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -12,6 +13,7 @@ import com.keptnotes.app.data.repository.NotesRepository
 import com.keptnotes.app.data.repository.SyncOutcome
 import com.keptnotes.app.domain.model.ChecklistItem
 import com.keptnotes.app.domain.model.KeptNote
+import com.keptnotes.app.icon.ThemeIconManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -65,6 +67,7 @@ private data class SyncStatusState(
 )
 
 class NotesViewModel(
+    private val appContext: Context,
     private val repository: NotesRepository,
     private val preferences: PreferencesRepository,
     private val api: KeptApiClient,
@@ -171,7 +174,10 @@ class NotesViewModel(
     }
 
     fun setThemeMode(mode: ThemeMode) {
-        viewModelScope.launch { preferences.setThemeMode(mode) }
+        viewModelScope.launch {
+            preferences.setThemeMode(mode)
+            ThemeIconManager.syncIcon(appContext, mode)
+        }
     }
 
     fun setAutoSync(enabled: Boolean) {
@@ -335,13 +341,14 @@ class NotesViewModel(
     suspend fun loadNoteForEditor(localId: String): KeptNote? = repository.getNoteById(localId)
 
     class Factory(
+        private val appContext: Context,
         private val repository: NotesRepository,
         private val preferences: PreferencesRepository,
         private val api: KeptApiClient,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return NotesViewModel(repository, preferences, api) as T
+            return NotesViewModel(appContext, repository, preferences, api) as T
         }
     }
 }

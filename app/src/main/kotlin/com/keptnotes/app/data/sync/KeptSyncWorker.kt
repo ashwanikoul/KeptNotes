@@ -11,6 +11,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.keptnotes.app.KeptNotesApplication
+import com.keptnotes.app.icon.ThemeIconManager
 import java.util.concurrent.TimeUnit
 
 class KeptSyncWorker(
@@ -21,6 +22,7 @@ class KeptSyncWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? KeptNotesApplication ?: return Result.success()
         val prefs = app.preferencesRepository.current()
+        ThemeIconManager.syncIcon(applicationContext, prefs.themeMode)
         if (!prefs.isSignedIn || !prefs.autoSync) {
             return Result.success()
         }

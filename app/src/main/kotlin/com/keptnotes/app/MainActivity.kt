@@ -1,6 +1,7 @@
 package com.keptnotes.app
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -18,6 +19,7 @@ class MainActivity : ComponentActivity() {
 
         val app = application as KeptNotesApplication
         val factory = NotesViewModel.Factory(
+            appContext = applicationContext,
             repository = app.notesRepository,
             preferences = app.preferencesRepository,
             api = app.apiClient,
@@ -29,6 +31,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             KeptNotesApp(viewModel = viewModel)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        (application as? KeptNotesApplication)?.syncLauncherIcon(resources.configuration)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        (application as? KeptNotesApplication)?.syncLauncherIcon(newConfig)
     }
 
     override fun onNewIntent(intent: Intent) {
